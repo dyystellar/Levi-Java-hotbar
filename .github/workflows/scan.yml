@@ -1,0 +1,29 @@
+name: scan-so
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download .so from latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download -R "$GITHUB_REPOSITORY" -p 'libminecraftpe.so'
+
+      - name: Scan for hotbar-related names
+        run: |
+          KEYS='hotbar|selectSlot|SelectedSlot|PlayerInventory|MobEquipment|GameMode|InventoryTransaction'
+          sha256sum libminecraftpe.so > report.txt
+          readelf -n libminecraftpe.so | grep -i 'build id' >> report.txt || true
+          echo '--- exported symbols ---' >> report.txt
+          nm -DC libminecraftpe.so | grep -iE "$KEYS" | head -n 300 >> report.txt || true
+          echo '--- strings (hex offset) ---' >> report.txt
+          strings -a -t x -n 6 libminecraftpe.so | grep -iE "$KEYS" | head -n 600 >> report.txt || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: report.txt
