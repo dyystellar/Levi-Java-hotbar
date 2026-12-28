@@ -1,0 +1,101 @@
+name: deep-scan
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  deep:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download .so
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download -R "$GITHUB_REPOSITORY" -p 'libminecraftpe.so'
+
+      - name: Trace functions
+        run: |
+          pip install pyelftools numpy
+          RE=$(command -v llvm-readelf || ls /usr/bin/llvm-readelf-* | tail -n1)
+          $RE -r libminecraftpe.so > relocs.txt
+          cat > deep.py <<'PY'
+          import re, struct, collections, numpy as np
+          from elftools.elf.elffile import ELFFile
+          data = open('libminecraftpe.so','rb').read()
+          elf = ELFFile(open('libminecraftpe.so','rb'))
+          loads = [(s['p_vaddr'], s['p_offset'], s['p_filesz'], s['p_flags'])
+                   for s in elf.iter_segments() if s['p_type']=='PT_LOAD']
+          def va(off):
+              for v,o,n,f in loads:
+                  if o <= off < o+n: return v+off-o
+          def fo(a):
+              for v,o,n,f in loads:
+                  if v <= a < v+n: return o+a-v
+          def is_code(a):
+              return any(f&1 and v <= a < v+n for v,o,n,f in loads)
+
+          # function starts from .eh_frame_hdr
+          h = elf.get_section_by_name('.eh_frame_hdr')
+          base, raw = h['sh_addr'], h.data()
+          count = struct.unpack_from('<I', raw, 8)[0]
+          starts = np.sort(np.frombuffer(raw, '<i4', count*2, 12)[0::2].astype(np.int64) + base)
+          def func(a):
+              i = np.searchsorted(starts, a, 'right') - 1
+              return int(starts[i])
+
+          # relocations: pointer slot -> target
+          slots = {}
+          for line in open('relocs.txt'):
+              p = line.split()
+              if 'R_AARCH64_RELATIVE' not in line: continue
+              off = int(p[0],16)
+              tail = p[-1]
+              if len(p) >= 4 and tail != 'R_AARCH64_RELATIVE': slots[off] = int(tail,16)
+              elif fo(off) is not None: slots[off] = struct.unpack_from('<Q', data, fo(off))[0]
+          back = collections.defaultdict(list)
+          for k,v in slots.items(): back[v].append(k)
+
+          out = open('deep.txt','w')
+          for name in ['8GameMode','12SurvivalMode','15PlayerInventory','11LocalPlayer']:
+              out.write(f'== vtable {name} ==\n')
+              for m in re.finditer(re.escape(b'\0'+name.encode()+b'\0'), data):
+                  for ref in back.get(va(m.start()+1), []):
+                      for slot in back.get(ref-8, []):
+                          p, i = slot+8, 0
+                          while p in slots and is_code(slots[p]) and i < 400:
+                              out.write(f'{i} {slots[p]:x}\n'); p += 8; i += 1
+
+          # ADRP+ADD references to interesting strings
+          targets = {}
+          for t in [b'selectSlot', b'selectedSlot', b'HOTBAR_SWAP', b', selectedSlot = ',
+                    b'LocalPlayer::sendComplexInventoryTransaction', b'MobEquipmentPacket',
+                    b'ItemUseOnActorInventoryTransaction::handle', b'ItemUseInventoryTransaction::handle']:
+              for m in re.finditer(re.escape(t), data):
+                  if va(m.start()) is not None: targets[va(m.start())] = t.decode()
+          tarr = np.array(sorted(targets), dtype=np.int64)
+          for v,o,n,f in loads:
+              if not f&1: continue
+              w = np.frombuffer(data, '<u4', n//4, o).astype(np.int64)
+              pc = v + np.arange(len(w), dtype=np.int64)*4
+              idx = np.nonzero((w & 0x9F000000) == 0x90000000)[0]
+              imm = (((w[idx]>>5)&0x7FFFF)<<2) | ((w[idx]>>29)&3)
+              imm = np.where(imm >= 1<<20, imm-(1<<21), imm)
+              page = (pc[idx] & ~0xFFF) + (imm<<12)
+              rd = w[idx] & 31
+              for k in range(1,5):
+                  j = np.minimum(idx+k, len(w)-1)
+                  ins = w[j]
+                  ok = ((ins & 0xFFC00000) == 0x91000000) & (((ins>>5)&31) == rd)
+                  addr = page + ((ins>>10)&0xFFF)
+                  hit = ok & np.isin(addr, tarr)
+                  for a,t in zip(pc[idx][hit], addr[hit]):
+                      out.write(f'ref {targets[int(t)]!r} at {a:x} in func {func(a):x}\n')
+          PY
+          python3 deep.py
+          sha256sum libminecraftpe.so >> deep.txt
+          wc -l deep.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deep
+          path: deep.txt
