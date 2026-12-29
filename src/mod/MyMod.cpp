@@ -41,6 +41,8 @@ bool ClangeMeMod::load() {
     }
     mConfig = mConfigFile->value();
 
+    probeStart(self.getDataDir());
+
     self.getLogger().info("Loaded {} from {}", self.getName(), self.getModDir().string());
     return true;
 }
