@@ -4,6 +4,8 @@
 
 #include <pl/Mod.hpp>
 
+#include "Probe.inc"
+
 namespace clange_me {
 
 ClangeMeMod &ClangeMeMod::instance() {
